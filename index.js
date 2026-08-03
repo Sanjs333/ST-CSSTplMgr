@@ -215,7 +215,17 @@ $(() => {
     return "/* === /" + markName(tpl) + " [" + tpl.id + "] === */";
   }
   function buildBlock(tpl) {
-    return "\n" + bStart(tpl) + "\n" + tpl.css + "\n" + bEnd(tpl);
+    return (
+      "\n\n" +
+      bStart(tpl) +
+      "\n" +
+      String(tpl.css || "").replace(/^\s*\n+|\s+$/g, "") +
+      "\n" +
+      bEnd(tpl)
+    );
+  }
+  function appendBlock(css, tpl) {
+    return String(css).replace(/\s+$/, "") + buildBlock(tpl);
   }
   function stripById(css, id) {
     const e = esc(id);
@@ -303,6 +313,58 @@ $(() => {
     return baked;
   }
 
+  function ctmBlockRanges(css) {
+    const ranges = [];
+    const re =
+      /\/\* === [^\n]*\[([^\]\n]+)\] === \*\/[\s\S]*?\/\* === \/[^\n]*\[\1\] === \*\//g;
+    let m;
+    while ((m = re.exec(css))) ranges.push([m.index, m.index + m[0].length]);
+    return ranges;
+  }
+  function ctmLooseRegex(css) {
+    const tokens = String(css).trim().split(/\s+/);
+    if (!tokens.length || tokens.length > 600) return null;
+    return new RegExp(tokens.map(esc).join("\\s+"), "g");
+  }
+  function syncBakedCss(oldCss, newCss) {
+    const ta = getTA();
+    if (!ta) return false;
+    const oldTrim = String(oldCss || "").trim();
+    const newTrim = String(newCss || "").trim();
+    if (!oldTrim || oldTrim === newTrim) return false;
+    const full = ta.value;
+    let raw = full;
+    load().forEach((t) => {
+      raw = stripById(raw, t.id);
+    });
+    let re = null;
+    const probe = ctmLooseRegex(oldTrim);
+    if (probe && probe.test(raw)) re = ctmLooseRegex(oldTrim);
+    if (!re && raw.indexOf(oldTrim) >= 0) re = new RegExp(esc(oldTrim), "g");
+    if (!re) return false;
+    const ranges = ctmBlockRanges(full);
+    const inBlock = (i) => ranges.some(([s, e]) => i >= s && i < e);
+    let out = "",
+      last = 0,
+      hit = false,
+      m;
+    re.lastIndex = 0;
+    while ((m = re.exec(full))) {
+      if (m[0].length === 0) {
+        re.lastIndex++;
+        continue;
+      }
+      if (!inBlock(m.index)) {
+        out += full.slice(last, m.index) + newTrim;
+        last = m.index + m[0].length;
+        hit = true;
+      }
+    }
+    if (!hit) return false;
+    out += full.slice(last);
+    applyCSS(out);
+    return true;
+  }
   function shouldApply(tpl) {
     if (!tpl.enabled) return false;
     const b = tpl.themeBindings;
@@ -317,14 +379,10 @@ $(() => {
       b &&
       b.length > 0 &&
       !b.includes(getCurrentTheme()) &&
-      !_bakedIds.has(tpl.id)
+      !getBakedTemplateIds().has(tpl.id)
     );
   }
 
-  function enableTpl(tpl) {
-    if (getBakedTemplateIds().has(tpl.id)) return;
-    if (!hasBlock(tpl)) applyCSS((getTA()?.value || "") + buildBlock(tpl));
-  }
   function disableTpl(tpl) {
     const ta = getTA();
     if (ta) applyCSS(stripById(ta.value, tpl.id));
@@ -333,8 +391,9 @@ $(() => {
     const ta = getTA();
     if (!ta) return;
     let css = stripById(ta.value, tpl.id);
+    _bakedIdsCache = null;
     if (shouldApply(tpl) && !getBakedTemplateIds().has(tpl.id))
-      css += buildBlock(tpl);
+      css = appendBlock(css, tpl);
     applyCSS(css);
   }
 
@@ -344,39 +403,47 @@ $(() => {
     if (!t) return;
     t.enabled = on;
     save(list);
-    if (shouldApply(t)) enableTpl(t);
-    else disableTpl(t);
+    applyTplState(t);
   }
   function setGroupEnabled(gName, on) {
     const list = load();
     list.forEach((t) => {
-      if (t.group === gName) {
-        t.enabled = on;
-        if (shouldApply(t)) enableTpl(t);
-        else disableTpl(t);
-      }
+      if (t.group === gName) t.enabled = on;
     });
     save(list);
+    refreshAllEnabled();
     render();
   }
 
   function fillTpl(id) {
     const list = load();
     const tpl = list.find((x) => x.id === id);
-    if (!tpl) return;
+    if (!tpl) return false;
     const ta = getTA();
-    if (!ta) return;
+    if (!ta) return false;
+    _bakedIdsCache = null;
+    if (getBakedTemplateIds().has(tpl.id)) {
+      notify("info", "「" + tpl.name + "」的内容已经在当前主题里了");
+      if (tpl.enabled) {
+        tpl.enabled = false;
+        save(list);
+        applyTplState(tpl);
+      }
+      render();
+      return false;
+    }
     const origCss = ta.value;
     let clean = ta.value;
     list.forEach((t) => {
       clean = stripById(clean, t.id);
     });
     const baked =
-      (clean.trim() ? clean.replace(/\s*$/, "") + "\n\n" : "") + tpl.css;
+      (clean.trim() ? clean.replace(/\s*$/, "") + "\n\n" : "") +
+      String(tpl.css || "").trim();
     applyCSS(baked);
     if (!saveTheme()) {
       applyCSS(origCss);
-      return;
+      return false;
     }
     tpl.enabled = false;
     save(list);
@@ -387,10 +454,11 @@ $(() => {
         shouldApply(t) &&
         !restored.includes("[" + t.id + "] ===")
       )
-        restored += buildBlock(t);
+        restored = appendBlock(restored, t);
     });
     if (restored !== baked) applyCSS(restored);
     render();
+    return true;
   }
 
   function duplicateTpl(id) {
@@ -410,21 +478,43 @@ $(() => {
   function fillGroup(gName) {
     const list = load();
     const gtpls = list.filter((t) => t.group === gName);
-    if (!gtpls.length) return;
+    if (!gtpls.length) return false;
     const ta = getTA();
-    if (!ta) return;
+    if (!ta) return false;
+    _bakedIdsCache = null;
+    const bakedIds = getBakedTemplateIds();
+    const pending = gtpls.filter((t) => !bakedIds.has(t.id));
+    if (!pending.length) {
+      notify("info", "分组「" + gName + "」的内容已经在当前主题里了");
+      let anyOn = false;
+      gtpls.forEach((t) => {
+        if (t.enabled) {
+          t.enabled = false;
+          anyOn = true;
+        }
+      });
+      if (anyOn) {
+        save(list);
+        refreshAllEnabled();
+      }
+      render();
+      return false;
+    }
     const origCss = ta.value;
     let clean = ta.value;
     list.forEach((t) => {
       clean = stripById(clean, t.id);
     });
-    const combined = gtpls.map((t) => t.css).join("\n\n");
+    const combined = pending
+      .map((t) => String(t.css || "").trim())
+      .filter(Boolean)
+      .join("\n\n");
     const baked =
       (clean.trim() ? clean.replace(/\s*$/, "") + "\n\n" : "") + combined;
     applyCSS(baked);
     if (!saveTheme()) {
       applyCSS(origCss);
-      return;
+      return false;
     }
     const groupIds = gtpls.map((t) => t.id);
     gtpls.forEach((t) => {
@@ -438,10 +528,11 @@ $(() => {
         shouldApply(t) &&
         !restored.includes("[" + t.id + "] ===")
       )
-        restored += buildBlock(t);
+        restored = appendBlock(restored, t);
     });
     if (restored !== baked) applyCSS(restored);
     render();
+    return true;
   }
 
   function reapplyEnabled() {
@@ -457,7 +548,7 @@ $(() => {
         !baked.has(tpl.id) &&
         !css.includes("[" + tpl.id + "] ===")
       ) {
-        css += buildBlock(tpl);
+        css = appendBlock(css, tpl);
         changed = true;
       }
     });
@@ -475,7 +566,7 @@ $(() => {
       const want = shouldApply(tpl) && !baked.has(tpl.id),
         has = css.includes("[" + tpl.id + "] ===");
       if (want && !has) {
-        css += buildBlock(tpl);
+        css = appendBlock(css, tpl);
         changed = true;
       } else if (!want && has) {
         css = stripById(css, tpl.id);
@@ -609,7 +700,7 @@ $(() => {
           }
         });
         save(list);
-        reapplyEnabled();
+        refreshAllEnabled();
         render();
         const parts = [];
         if (added) parts.push("新增 " + added);
@@ -1331,12 +1422,10 @@ $(() => {
         bindListEl.querySelectorAll("input[type=checkbox]:checked"),
       ).map((cb) => cb.value);
       l.forEach((t) => {
-        if (ids.includes(t.id)) {
-          t.themeBindings = chosen.slice();
-          applyTplState(t);
-        }
+        if (ids.includes(t.id)) t.themeBindings = chosen.slice();
       });
       save(l);
+      refreshAllEnabled();
       render();
     }
     if (!ST || typeof ST.callGenericPopup !== "function") {
@@ -1379,7 +1468,6 @@ $(() => {
 .ctm-group { margin-top:2px; }
 .ctm-group-header { background:var(--black20a,rgba(0,0,0,.1)); border:1px solid var(--SmartThemeBorderColor,rgba(255,255,255,.25)); border-radius:8px; padding:4px 6px; min-height:28px; margin-bottom:3px; font-size:.9em; font-weight:600; letter-spacing:.01em; transition:background .2s,box-shadow .2s; }
 .ctm-group-header:hover { background:var(--black20a,rgba(0,0,0,.1)); box-shadow:0 1px 4px rgba(0,0,0,.12); }
-.ctm-group-header .checkbox_label { margin:0; flex-shrink:0; }
 .ctm-group-header.ctm-dragging { opacity:.4; }
 .ctm-group-name { cursor:inherit; }
 .ctm-group-count { font-size:.90em; opacity:.55; flex-shrink:0; white-space:nowrap; padding:1px 6px; border-radius:10px; background:var(--black20a,rgba(0,0,0,.12));}
@@ -1418,7 +1506,6 @@ $(() => {
   let editingId = null;
   let batchMode = false;
   const batchSel = new Set();
-  let _bakedIds = new Set();
   let _bakedIdsCache = null;
   let searchQuery = "";
   let collapsed = true;
@@ -1536,11 +1623,42 @@ $(() => {
     const el = mainDoc.getElementById("ctm-status");
     if (!el) return;
     const list = load();
+    const bakedSet = getBakedTemplateIds();
     const applied = list.filter((t) => hasBlock(t)).length;
-    el.textContent =
-      applied > 0
-        ? "当前主题已应用 " + applied + " 个模板"
-        : "当前主题暂未应用模板";
+    const bakedCount = list.filter((t) => bakedSet.has(t.id)).length;
+    const parts = [];
+    if (applied > 0) parts.push("应用 " + applied + " 个");
+    if (bakedCount > 0) parts.push("填充 " + bakedCount + " 个");
+    el.textContent = parts.length
+      ? "当前主题已" + parts.join(" / ")
+      : "当前主题暂未应用模板";
+  }
+  function updateGroupStats() {
+    const listEl = mainDoc.getElementById("ctm-list");
+    if (!listEl) return;
+    const list = load();
+    listEl.querySelectorAll(".ctm-group").forEach((g) => {
+      const header = g.querySelector(".ctm-group-header");
+      if (!header) return;
+      const gName = header.dataset.group;
+      const gtpls = list.filter((t) => t.group === gName);
+      if (!gtpls.length) return;
+      const gOn = gtpls.filter((t) => t.enabled === true).length;
+      const cntEl = header.querySelector(".ctm-group-count");
+      if (cntEl) {
+        cntEl.textContent = gOn + "/" + gtpls.length;
+        cntEl.title = "本组已启用 " + gOn + " 个 / 共 " + gtpls.length + " 个";
+      }
+      const tg = header.querySelector(".ctm-action-toggle");
+      if (tg) {
+        const allOn = gOn === gtpls.length;
+        tg.classList.toggle("fa-toggle-on", allOn);
+        tg.classList.toggle("fa-toggle-off", !allOn);
+        tg.title = allOn ? "关闭整个分组" : "启用整个分组";
+        tg.style.color = allOn ? "var(--SmartThemeValidColor,#4caf50)" : "";
+        tg.style.opacity = allOn ? "" : "0.5";
+      }
+    });
   }
   function renderToolbar() {
     const toolbar = mainDoc.getElementById("ctm-toolbar");
@@ -1561,12 +1679,10 @@ $(() => {
       });
     if (!batchMode) {
       const searchWrap = mk("div", {
-        cls: "ctm-search-wrap",
         style:
           "position:relative;display:flex;align-items:center;flex:1 1 60px;min-width:60px;",
       });
       const searchInput = mk("input", {
-        id: "ctm-search",
         cls: "text_pole",
         attr: { type: "text", placeholder: "搜索名称或内容..." },
         style:
@@ -1660,13 +1776,13 @@ $(() => {
           if (!batchSel.size) return;
           const list = load();
           const selected = list.filter((t) => batchSel.has(t.id));
+          if (!selected.length) return;
           const turnOn = !selected.every((t) => t.enabled);
           selected.forEach((t) => {
             t.enabled = turnOn;
-            if (shouldApply(t)) enableTpl(t);
-            else disableTpl(t);
           });
           save(list);
+          refreshAllEnabled();
           render();
         }),
       );
@@ -1752,12 +1868,13 @@ $(() => {
       cls: "ctm-item flex-container flexnowrap alignitemscenter gap5",
     });
     item.dataset.id = tpl.id;
+    const isBaked = getBakedTemplateIds().has(tpl.id);
     if (!tpl.enabled) item.classList.add("ctm-inactive");
-    if (_bakedIds.has(tpl.id)) item.classList.add("ctm-baked-in");
+    if (isBaked) item.classList.add("ctm-baked-in");
 
     function makeToggle() {
       const dormant = isDormant(tpl);
-      const baked = _bakedIds.has(tpl.id);
+      const baked = isBaked;
       const toggle = mk("div", {
         cls:
           "menu_button menu_button_icon fa-solid ctm-action-btn ctm-action-toggle " +
@@ -1782,7 +1899,7 @@ $(() => {
           click: (e) => {
             e.stopPropagation();
             const newState = !tpl.enabled;
-            if (newState && _bakedIds.has(tpl.id)) {
+            if (newState && getBakedTemplateIds().has(tpl.id)) {
               notify(
                 "info",
                 "「" + tpl.name + "」已填充进当前主题，无需重复启用",
@@ -1796,7 +1913,7 @@ $(() => {
               b &&
               b.length > 0 &&
               !b.includes(getCurrentTheme()) &&
-              !_bakedIds.has(tpl.id);
+              !getBakedTemplateIds().has(tpl.id);
             if (boundElsewhere) {
               render();
               return;
@@ -1814,6 +1931,7 @@ $(() => {
             }
             toggle.title = newState ? "点击禁用" : "点击启用";
             updateStatus();
+            updateGroupStats();
           },
         },
       });
@@ -1854,7 +1972,7 @@ $(() => {
           title: tpl.name,
         }),
       );
-      if (_bakedIds.has(tpl.id))
+      if (isBaked)
         item.appendChild(
           mk("span", {
             cls: "ctm-baked-tag",
@@ -1912,13 +2030,12 @@ $(() => {
                 tpl.name +
                 "」的 CSS 直接填充写入当前主题并保存？\n\n它会作为普通 CSS 融进主题，之后由你自己管理。",
             ).then((ok) => {
-              if (ok) {
-                fillTpl(tpl.id);
+              if (!ok) return;
+              if (fillTpl(tpl.id))
                 notify(
                   "success",
                   "「" + tpl.name + "」已填充进主题，临时开关已自动关闭",
                 );
-              }
             });
           },
         },
@@ -2152,13 +2269,45 @@ $(() => {
             } else {
               const i = list.findIndex((x) => x.id === editingId);
               if (i >= 0) {
+                const oldCss = list[i].css || "";
+                const cssChanged = oldCss.trim() !== String(css).trim();
+                const wasBaked = getBakedTemplateIds().has(editingId);
                 list[i].name = name;
                 list[i].css = css;
                 list[i].themeBindings = themeBindings;
                 if (gName) list[i].group = gName;
                 else delete list[i].group;
                 save(list);
-                applyTplState(list[i]);
+                _bakedIdsCache = null;
+                let deferred = false;
+                if (wasBaked && cssChanged) {
+                  if (syncBakedCss(oldCss, css)) {
+                    if (saveTheme()) {
+                      deferred = true;
+                      notify("success", "已同步更新填充进主题的 CSS");
+                    }
+                  } else {
+                    notify(
+                      "warning",
+                      "「" +
+                        name +
+                        "」已融进当前主题，但没能自动定位到对应位置，请手动核对主题 CSS",
+                    );
+                  }
+                }
+                if (deferred) {
+                  const syncedId = list[i].id;
+                  setTimeout(() => {
+                    _bakedIdsCache = null;
+                    const l2 = load();
+                    const t2 = l2.find((x) => x.id === syncedId);
+                    if (t2) applyTplState(t2);
+                    if (editingId === null) render();
+                  }, 0);
+                } else {
+                  _bakedIdsCache = null;
+                  applyTplState(list[i]);
+                }
               }
             }
             editingId = null;
@@ -2188,7 +2337,6 @@ $(() => {
     editEl.style.display = "none";
     listEl.style.display = "";
     if (toolbarEl) toolbarEl.style.display = "";
-    _bakedIds = getBakedTemplateIds();
     renderToolbar();
     listEl.innerHTML = "";
 
@@ -2318,13 +2466,12 @@ $(() => {
                   gtpls.length +
                   " 个模板的 CSS 一起填充写入当前主题并保存？\n\n它们会作为普通 CSS 融进主题，之后由你自己管理。",
               ).then((ok) => {
-                if (ok) {
-                  fillGroup(gName);
+                if (!ok) return;
+                if (fillGroup(gName))
                   notify(
                     "success",
                     "分组「" + gName + "」已填充进主题，临时开关已自动关闭",
                   );
-                }
               });
             },
           },
@@ -2432,7 +2579,9 @@ $(() => {
           on: {
             click: (e) => {
               e.stopPropagation();
-              setGroupEnabled(gName, !gAllOn);
+              const cur = load().filter((t) => t.group === gName);
+              const nowAllOn = cur.length > 0 && cur.every((t) => t.enabled === true);
+              setGroupEnabled(gName, !nowAllOn);
             },
           },
         });
@@ -2709,9 +2858,14 @@ $(() => {
       _themeEl = mainDoc.getElementById("themes");
       if (_themeEl) {
         _themeListener = () => {
-          _bakedIdsCache = null;
-          refreshAllEnabled();
-          if (editingId === null) render();
+          const run = () => {
+            _bakedIdsCache = null;
+            refreshAllEnabled();
+            if (editingId === null) render();
+          };
+          run();
+          setTimeout(run, 300);
+          setTimeout(run, 1200);
         };
         _themeEl.addEventListener("change", _themeListener);
       }
