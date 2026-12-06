@@ -1516,6 +1516,15 @@ $(() => {
   let _saveAsGuardFetch = null;
   let collapsedGroups = loadCollapsedGroups();
 
+  function resetDrawerGroups() {
+    collapsedGroups = new Set(
+      load().map((tpl) => tpl.group).filter(Boolean),
+    );
+    saveCollapsedGroups(collapsedGroups);
+    // Search temporarily expands matching groups, so start a fresh drawer view.
+    searchQuery = "";
+  }
+
   function applyCollapse() {
     const icon = mainDoc.getElementById("ctm-chevron");
     const content = mainDoc.getElementById("ctm-content");
@@ -2009,7 +2018,7 @@ $(() => {
         },
       });
       const ed = mk("div", {
-        cls: "menu_button menu_button_icon fa-solid fa-pencil ctm-action-btn",
+        cls: "menu_button menu_button_icon fa-solid fa-pen ctm-action-btn",
         title: "编辑",
         on: {
           click: (e) => {
@@ -2835,8 +2844,16 @@ $(() => {
     );
     block.appendChild(contentDiv);
     anchor.insertAdjacentElement("afterend", block);
-    block.addEventListener("inline-drawer-toggle", () => {
-      collapsed = chevron.classList.contains("down");
+    // Own this drawer's toggle so state does not depend on host event timing.
+    hdr.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      collapsed = !collapsed;
+      if (!collapsed) {
+        resetDrawerGroups();
+        render();
+      }
+      applyCollapse();
     });
     applyCollapse();
     setTimeout(applyCollapse, 300);
